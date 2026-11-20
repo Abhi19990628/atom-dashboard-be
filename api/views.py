@@ -6663,7 +6663,8 @@ def add_operator(request):
             },
             status=500,
         )
-
+        
+        
 @api_view(["GET"])
 def get_machines_by_plant(request):
     """Get machine numbers based on plant"""
