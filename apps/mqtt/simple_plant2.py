@@ -10500,6 +10500,7 @@ def on_disconnect(client, userdata, rc):
 
 
 def start_plant2_mqtt():
+    
     print("\n" + "🚀" * 50)
     print("🚀 STARTING PLANT 2 MQTT CLIENT")
     print("🚀" * 50 + "\n")
