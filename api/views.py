@@ -1995,7 +1995,9 @@ def _plant_live_common(
         from apps.machines.machine_state import MACHINE_STATE
         import pytz
         from datetime import datetime, timedelta
+        from time import perf_counter
 
+        live_request_started_at = perf_counter()
         ist_tz = pytz.timezone("Asia/Kolkata")
         now_ist = datetime.now(ist_tz)
 
@@ -2047,6 +2049,30 @@ def _plant_live_common(
         bulk_first_machine_on = {}
         bulk_first_count = {}
 
+        def execute_live_query(cursor, label, sql, params):
+            started_at = perf_counter()
+            try:
+                cursor.execute(sql, params)
+            finally:
+                elapsed_seconds = perf_counter() - started_at
+                if elapsed_seconds >= 2:
+                    print(
+                        f"⏱ Plant {plant_no} live SQL slow: "
+                        f"{label} took {elapsed_seconds:.2f}s"
+                    )
+
+        def fetch_live_rows(cursor, label):
+            started_at = perf_counter()
+            rows = cursor.fetchall()
+            elapsed_seconds = perf_counter() - started_at
+            if elapsed_seconds >= 2:
+                print(
+                    f"⏱ Plant {plant_no} live DB fetch slow: "
+                    f"{label} fetched {len(rows)} rows in "
+                    f"{elapsed_seconds:.2f}s"
+                )
+            return rows
+
         def add_ideal_row(target, machine_key, online_seconds, offline_seconds):
             target[str(machine_key).strip()] = {
                 "ONLINE": int(online_seconds or 0),
@@ -2058,34 +2084,66 @@ def _plant_live_common(
 
         try:
             with connection.cursor() as cursor:
-                # Current hour count - direct DB sum, so restart ke baad bhi count sahi rahega.
-                cursor.execute(
+                # Aggregate current hour, previous hour and first production
+                # time in one timestamp-bounded pass over the plant table.
+                # The dashboard used to scan this table separately for each
+                # metric, which became expensive as the MQTT history grew.
+                production_scan_start = min(
+                    previous_hour_start_naive, shift_start_naive
+                )
+                execute_live_query(
+                    cursor,
+                    "production_metrics",
                     f"""
-                    SELECT TRIM(machine_no::text), COALESCE(SUM(count), 0)
+                    SELECT
+                        TRIM(machine_no::text) AS machine_key,
+                        COALESCE(SUM(count) FILTER (
+                            WHERE timestamp >= %s AND timestamp < %s
+                        ), 0) AS current_hour_count,
+                        COALESCE(SUM(count) FILTER (
+                            WHERE timestamp >= %s AND timestamp < %s
+                        ), 0) AS last_hour_count,
+                        MIN(timestamp) FILTER (
+                            WHERE timestamp >= %s
+                              AND timestamp < %s
+                              AND COALESCE(count, 0) > 0
+                        ) AS first_count_time
                     FROM {data_table}
                     WHERE timestamp >= %s AND timestamp < %s
                     GROUP BY TRIM(machine_no::text)
                     """,
-                    [current_hour_naive, now_naive],
+                    [
+                        current_hour_naive,
+                        now_naive,
+                        previous_hour_start_naive,
+                        current_hour_naive,
+                        shift_start_naive,
+                        now_naive,
+                        production_scan_start,
+                        now_naive,
+                    ],
                 )
-                for machine_key, total_count in cursor.fetchall():
-                    bulk_current_hour[str(machine_key).strip()] = int(total_count or 0)
-
-                # Last completed hour count.
-                cursor.execute(
-                    f"""
-                    SELECT TRIM(machine_no::text), COALESCE(SUM(count), 0)
-                    FROM {data_table}
-                    WHERE timestamp >= %s AND timestamp < %s
-                    GROUP BY TRIM(machine_no::text)
-                    """,
-                    [previous_hour_start_naive, current_hour_naive],
-                )
-                for machine_key, total_count in cursor.fetchall():
-                    bulk_last_hour[str(machine_key).strip()] = int(total_count or 0)
+                for (
+                    machine_key,
+                    current_hour_count,
+                    last_hour_count,
+                    first_count_time,
+                ) in fetch_live_rows(cursor, "production_metrics"):
+                    machine_key = str(machine_key).strip()
+                    bulk_current_hour[machine_key] = int(current_hour_count or 0)
+                    bulk_last_hour[machine_key] = int(last_hour_count or 0)
+                    if first_count_time is not None:
+                        # plant1_data / plant2_data timestamp is local DB time.
+                        if first_count_time.tzinfo is None:
+                            first_count_time = ist_tz.localize(first_count_time)
+                        else:
+                            first_count_time = first_count_time.astimezone(ist_tz)
+                        bulk_first_count[machine_key] = first_count_time
 
                 # Latest shift cumulative.
-                cursor.execute(
+                execute_live_query(
+                    cursor,
+                    "shift_cumulative",
                     f"""
                     SELECT DISTINCT ON (TRIM(machine_no::text))
                         TRIM(machine_no::text) AS machine_key,
@@ -2098,7 +2156,9 @@ def _plant_live_common(
                     """,
                     [current_shift, shift_start_naive, now_naive],
                 )
-                for machine_key, cumulative_count in cursor.fetchall():
+                for machine_key, cumulative_count in fetch_live_rows(
+                    cursor, "shift_cumulative"
+                ):
                     bulk_cumulative[str(machine_key).strip()] = int(
                         cumulative_count or 0
                     )
@@ -2116,7 +2176,9 @@ def _plant_live_common(
                 # - New shift automatically starts with blank value.
                 # ==========================================================
 
-                cursor.execute(
+                execute_live_query(
+                    cursor,
+                    "machine_on_time",
                     """
                     SELECT
                         TRIM(machine_no::text) AS machine_key,
@@ -2135,7 +2197,9 @@ def _plant_live_common(
                     ],
                 )
 
-                for machine_key, first_on_time in cursor.fetchall():
+                for machine_key, first_on_time in fetch_live_rows(
+                    cursor, "machine_on_time"
+                ):
 
                     if first_on_time is None:
                         continue
@@ -2147,52 +2211,6 @@ def _plant_live_common(
                         first_on_time = first_on_time.astimezone(ist_tz)
 
                     bulk_first_machine_on[str(machine_key).strip()] = first_on_time
-
-                # ==========================================================
-                # FIRST PRODUCTION COUNT OF CURRENT SHIFT
-                #
-                # Source:
-                # plant1_data / plant2_data
-                #
-                # count > 0 is important:
-                # snapshot / zero-count rows must NOT become
-                # "Start Production at".
-                #
-                # - First count only.
-                # - Later production restart does NOT change it.
-                # - Backend restart does NOT change it.
-                # - New shift automatically starts blank.
-                # ==========================================================
-
-                cursor.execute(
-                    f"""
-                    SELECT
-                        TRIM(machine_no::text) AS machine_key,
-                        MIN(timestamp) AS first_count_time
-                    FROM {data_table}
-                    WHERE timestamp >= %s
-                      AND timestamp < %s
-                      AND COALESCE(count, 0) > 0
-                    GROUP BY TRIM(machine_no::text)
-                    """,
-                    [
-                        shift_start_naive,
-                        now_naive,
-                    ],
-                )
-
-                for machine_key, first_count_time in cursor.fetchall():
-
-                    if first_count_time is None:
-                        continue
-
-                    # plant1_data / plant2_data timestamp is local DB time.
-                    if first_count_time.tzinfo is None:
-                        first_count_time = ist_tz.localize(first_count_time)
-                    else:
-                        first_count_time = first_count_time.astimezone(ist_tz)
-
-                    bulk_first_count[str(machine_key).strip()] = first_count_time
 
                 # Ideal summaries: today, current shift, current hour.
                 # ==========================================================
@@ -2209,12 +2227,21 @@ def _plant_live_common(
                 #    Current live time is added separately below.
                 # ==========================================================
 
+                ideal_summary_rows = None
+                prepared_ideal_rows = None
+                ideal_summary_lookback = min(
+                    today_start_ideal_tz,
+                    shift_start_ideal_tz,
+                    current_hour_ideal_tz,
+                ) - timedelta(hours=1)
+
                 def fill_ideal_summary(
                     target,
                     start_bound,
                     end_bound,
-                    with_shift,
                 ):
+
+                    nonlocal ideal_summary_rows, prepared_ideal_rows
 
                     # One-hour lookback is important.
                     #
@@ -2236,125 +2263,86 @@ def _plant_live_common(
                     # This correctly handles an event crossing a shift boundary.
                     # ==========================================================
 
-                    params = [
-                        plant_location,
-                        end_bound,
-                        lookback_start,
-                    ]
-
-                    shift_sql = ""
-
-                    cursor.execute(
-                        f"""
-                        SELECT
-                            TRIM(machine_no::text) AS machine_key,
-
-                            UPPER(
-                                TRIM(
-                                    ideal_mode
-                                )
-                            ) AS mode,
-
-                            ideal_start_at,
-                            ideal_end_at,
-
-                            UPPER(
-                                TRIM(
-                                    COALESCE(
-                                        closed_by,
-                                        ''
-                                    )
-                                )
-                            ) AS closed_by
-
-                        FROM live_data.ideal_time_segments_reason
-
-                        WHERE TRIM(plant_location) = %s
-
-                          {shift_sql}
-
-                          AND UPPER(TRIM(ideal_mode))
-                              IN ('ONLINE', 'OFFLINE')
-
-                          -- Stored means CLOSED only.
-                          AND ideal_start_at IS NOT NULL
-                          AND ideal_end_at IS NOT NULL
-                          AND ideal_time IS NOT NULL
-
-                          -- Physical overlap with our lookback window.
-                          AND ideal_start_at
-                              < %s::timestamp WITH TIME ZONE
-
-                          AND ideal_end_at
-                              > %s::timestamp WITH TIME ZONE
-
-                        ORDER BY
-                            TRIM(machine_no::text),
-                            UPPER(TRIM(ideal_mode)),
-                            ideal_start_at,
-                            ideal_end_at,
-                            id
-                        """,
-                        params,
-                    )
-
-                    # ------------------------------------------------------
-                    # Group rows machine + mode wise
-                    # ------------------------------------------------------
-
-                    grouped = {}
-
-                    for (
-                        machine_key,
-                        mode,
-                        row_start,
-                        row_end,
-                        closed_by,
-                    ) in cursor.fetchall():
-
-                        machine_key = str(machine_key).strip()
-
-                        mode = str(mode or "").strip().upper()
-
-                        closed_by = str(closed_by or "").strip().upper()
-
-                        if mode not in {
-                            "ONLINE",
-                            "OFFLINE",
-                        }:
-                            continue
-
-                        if row_start is None or row_end is None or row_end <= row_start:
-                            continue
-
-                        grouped.setdefault(
-                            (
-                                machine_key,
-                                mode,
-                            ),
-                            [],
-                        ).append(
-                            (
-                                row_start,
-                                row_end,
-                                closed_by,
-                            )
+                    if ideal_summary_rows is None:
+                        execute_live_query(
+                            cursor,
+                            "ideal_summary",
+                            """
+                            SELECT
+                                TRIM(machine_no::text) AS machine_key,
+                                UPPER(TRIM(ideal_mode)) AS mode,
+                                ideal_start_at,
+                                ideal_end_at,
+                                UPPER(TRIM(COALESCE(closed_by, ''))) AS closed_by
+                            FROM live_data.ideal_time_segments_reason
+                            WHERE TRIM(plant_location) = %s
+                              AND UPPER(TRIM(ideal_mode)) IN ('ONLINE', 'OFFLINE')
+                              AND ideal_start_at IS NOT NULL
+                              AND ideal_end_at IS NOT NULL
+                              AND ideal_time IS NOT NULL
+                              AND ideal_start_at < %s::timestamp WITH TIME ZONE
+                              AND ideal_end_at > %s::timestamp WITH TIME ZONE
+                            """,
+                            [plant_location, now_ideal_tz, ideal_summary_lookback],
+                        )
+                        ideal_summary_rows = fetch_live_rows(
+                            cursor, "ideal_summary"
                         )
 
-                    # ------------------------------------------------------
-                    # Build physical events
-                    # ------------------------------------------------------
+                    # Normalize, group and sort the DB rows once. Today,
+                    # shift and hour summaries reuse these prepared rows.
+                    if prepared_ideal_rows is None:
+                        prepare_started_at = perf_counter()
+                        prepared_ideal_rows = {}
 
-                    for (
-                        machine_key,
-                        mode,
-                    ), rows in grouped.items():
+                        for (
+                            machine_key,
+                            mode,
+                            row_start,
+                            row_end,
+                            closed_by,
+                        ) in ideal_summary_rows:
+                            if (
+                                row_start is None
+                                or row_end is None
+                                or row_end <= row_start
+                            ):
+                                continue
 
-                        rows.sort(
-                            key=lambda item: (
-                                item[0],
-                                item[1],
+                            machine_key = str(machine_key).strip()
+                            mode = str(mode or "").strip().upper()
+                            if mode not in {"ONLINE", "OFFLINE"}:
+                                continue
+
+                            prepared_ideal_rows.setdefault(
+                                (machine_key, mode), []
+                            ).append(
+                                (
+                                    row_start,
+                                    row_end,
+                                    str(closed_by or "").strip().upper(),
+                                )
                             )
+
+                        for rows in prepared_ideal_rows.values():
+                            rows.sort(key=lambda item: (item[0], item[1]))
+
+                        prepare_elapsed = perf_counter() - prepare_started_at
+                        if prepare_elapsed >= 2:
+                            print(
+                                f"⏱ Plant {plant_no} ideal rows prepare: "
+                                f"{len(ideal_summary_rows)} rows in "
+                                f"{prepare_elapsed:.2f}s"
+                            )
+
+                    # Build physical events from the same qualifying rows as
+                    # before. Prepared lists are already sorted, so each
+                    # summary no longer repeats normalization/group/sort work.
+                    for (machine_key, mode), rows in prepared_ideal_rows.items():
+                        relevant_rows = (
+                            row
+                            for row in rows
+                            if row[0] < end_bound and row[1] > lookback_start
                         )
 
                         physical_events = []
@@ -2363,7 +2351,7 @@ def _plant_live_common(
                             row_start,
                             row_end,
                             closed_by,
-                        ) in rows:
+                        ) in relevant_rows:
 
                             if not physical_events:
 
@@ -2494,29 +2482,27 @@ def _plant_live_common(
                 # TODAY / SHIFT / CURRENT HOUR
                 # ==========================================================
 
+                ideal_summary_started_at = perf_counter()
+
                 for (
                     target,
                     start_bound,
                     end_bound,
-                    with_shift,
                 ) in [
                     (
                         bulk_ideal_today,
                         today_start_ideal_tz,
                         now_ideal_tz,
-                        False,
                     ),
                     (
                         bulk_ideal_shift,
                         shift_start_ideal_tz,
                         now_ideal_tz,
-                        True,
                     ),
                     (
                         bulk_ideal_hour,
                         current_hour_ideal_tz,
                         now_ideal_tz,
-                        False,
                     ),
                 ]:
 
@@ -2524,11 +2510,20 @@ def _plant_live_common(
                         target,
                         start_bound,
                         end_bound,
-                        with_shift,
+                    )
+
+                ideal_summary_elapsed = perf_counter() - ideal_summary_started_at
+                if ideal_summary_elapsed >= 2:
+                    print(
+                        f"⏱ Plant {plant_no} ideal summary Python: "
+                        f"{ideal_summary_elapsed:.2f}s over "
+                        f"{len(ideal_summary_rows or [])} rows"
                     )
 
                 # Latest valid tool id in current shift.
-                cursor.execute(
+                execute_live_query(
+                    cursor,
+                    "latest_tool",
                     f"""
                     SELECT DISTINCT ON (TRIM(machine_no::text))
                         TRIM(machine_no::text) AS machine_key,
@@ -2543,11 +2538,15 @@ def _plant_live_common(
                     """,
                     [shift_start_naive, now_naive],
                 )
-                for machine_key, tool_id in cursor.fetchall():
+                for machine_key, tool_id in fetch_live_rows(
+                    cursor, "latest_tool"
+                ):
                     bulk_latest_tool[str(machine_key).strip()] = tool_id
 
                 # Latest valid shut height in current shift.
-                cursor.execute(
+                execute_live_query(
+                    cursor,
+                    "latest_shut_height",
                     f"""
                     WITH valid_height AS (
                         SELECT
@@ -2571,7 +2570,9 @@ def _plant_live_common(
                     """,
                     [shift_start_naive, now_naive],
                 )
-                for machine_key, height_value in cursor.fetchall():
+                for machine_key, height_value in fetch_live_rows(
+                    cursor, "latest_shut_height"
+                ):
                     bulk_latest_shut_height[str(machine_key).strip()] = float(
                         height_value
                     )
@@ -2579,6 +2580,7 @@ def _plant_live_common(
         except Exception as e:
             print(f"❌ Plant {plant_no} live bulk query error: {e}")
 
+        machine_build_started_at = perf_counter()
         enhanced_machines = []
         problem_machines = []
 
@@ -3038,6 +3040,14 @@ def _plant_live_common(
                     }
                 )
 
+        machine_build_elapsed = perf_counter() - machine_build_started_at
+        if machine_build_elapsed >= 2:
+            print(
+                f"⏱ Plant {plant_no} machine state/payload build: "
+                f"{machine_build_elapsed:.2f}s for "
+                f"{len(all_mapped_machines)} machines"
+            )
+
         enhanced_machines.sort(key=lambda x: int(x.get("machine_no", 0)))
         on_machines = [m for m in enhanced_machines if m.get("machine_on")]
         producing_machines = [m for m in enhanced_machines if m.get("is_producing")]
@@ -3075,6 +3085,12 @@ def _plant_live_common(
         response["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
         response["Pragma"] = "no-cache"
         response["Expires"] = "0"
+        live_elapsed_seconds = perf_counter() - live_request_started_at
+        if live_elapsed_seconds >= 3:
+            print(
+                f"⏱ Plant {plant_no} live request total: "
+                f"{live_elapsed_seconds:.2f}s"
+            )
         return response
     except Exception as e:
         import traceback
@@ -4909,7 +4925,20 @@ def get_machine_changes_from_db(request):
         from datetime import datetime, date, time as dt_time
         import pytz
 
-        # Get filters
+        # Use the requested plant's live table. Keep table names on a fixed
+        # allowlist because identifiers cannot be passed as SQL parameters.
+        try:
+            plant_no = int(request.GET.get("plant_no", 2))
+        except (TypeError, ValueError):
+            return Response({"success": False, "error": "Invalid plant_no"}, status=400)
+
+        data_table = {
+            1: "live_data.plant1_data",
+            2: "live_data.plant2_data",
+        }.get(plant_no)
+        if not data_table:
+            return Response({"success": False, "error": "Invalid plant_no"}, status=400)
+
         machine_no = request.GET.get("machine_no", None)
 
         # Current date and shift
@@ -4923,7 +4952,14 @@ def get_machine_changes_from_db(request):
         current_time = now_ist.time()
         current_shift = "A" if shift_A_start <= current_time < shift_A_end else "B"
 
-        # Build query
+        # Restrict timestamp with a half-open day range so PostgreSQL can use
+        # the plant table's timestamp index. Filter by machine before LAG so a
+        # machine-card click does not window over every machine's shift data.
+        from datetime import timedelta
+
+        day_start = datetime.combine(today, dt_time.min)
+        day_end = day_start + timedelta(days=1)
+        machine_filter = " AND machine_no = %s" if machine_no else ""
         query = """
             WITH change_detection AS (
                 SELECT 
@@ -4934,15 +4970,19 @@ def get_machine_changes_from_db(request):
                     shift,
                     LAG(tool_id) OVER (PARTITION BY machine_no ORDER BY timestamp) as prev_tool_id,
                     LAG(shut_height) OVER (PARTITION BY machine_no ORDER BY timestamp) as prev_shut_height
-                FROM Plant2_data
-                WHERE DATE(timestamp) = %s
+                FROM {data_table}
+                WHERE timestamp >= %s
+                  AND timestamp < %s
                   AND shift = %s
+                  {machine_filter}
         """
 
-        params = [today, current_shift]
-
+        query = query.format(
+            data_table=data_table,
+            machine_filter=machine_filter,
+        )
+        params = [day_start, day_end, current_shift]
         if machine_no:
-            query += " AND machine_no = %s"
             params.append(machine_no)
 
         query += """
@@ -5533,15 +5573,9 @@ def get_current_operator_shift():
     if dt_time(8, 30) <= current_time < dt_time(20, 0):
         shift = "A"
 
-        start = timezone.make_aware(
-            datetime.combine(today, dt_time(8, 30)),
-            tz
-        )
+        start = timezone.make_aware(datetime.combine(today, dt_time(8, 30)), tz)
 
-        end = timezone.make_aware(
-            datetime.combine(today, dt_time(20, 0)),
-            tz
-        )
+        end = timezone.make_aware(datetime.combine(today, dt_time(20, 0)), tz)
 
         return shift, start, end
 
@@ -5549,14 +5583,10 @@ def get_current_operator_shift():
     if current_time >= dt_time(20, 30):
         shift = "B"
 
-        start = timezone.make_aware(
-            datetime.combine(today, dt_time(20, 30)),
-            tz
-        )
+        start = timezone.make_aware(datetime.combine(today, dt_time(20, 30)), tz)
 
         end = timezone.make_aware(
-            datetime.combine(today + timedelta(days=1), dt_time(8, 0)),
-            tz
+            datetime.combine(today + timedelta(days=1), dt_time(8, 0)), tz
         )
 
         return shift, start, end
@@ -5566,19 +5596,16 @@ def get_current_operator_shift():
         shift = "B"
 
         start = timezone.make_aware(
-            datetime.combine(today - timedelta(days=1), dt_time(20, 30)),
-            tz
+            datetime.combine(today - timedelta(days=1), dt_time(20, 30)), tz
         )
 
-        end = timezone.make_aware(
-            datetime.combine(today, dt_time(8, 0)),
-            tz
-        )
+        end = timezone.make_aware(datetime.combine(today, dt_time(8, 0)), tz)
 
         return shift, start, end
 
     # 08:00-08:30 AM or 08:00-08:30 PM = shift gap
     return None, None, None
+
 
 def get_assignment_shift_end(assignment):
     """
@@ -5591,34 +5618,22 @@ def get_assignment_shift_end(assignment):
     tz = timezone.get_current_timezone()
 
     if assignment.shift == "A":
-        end_naive = datetime.combine(
-            date,
-            dt_time(20, 0)
-        )
+        end_naive = datetime.combine(date, dt_time(20, 0))
 
     elif assignment.shift == "B":
 
         # Evening me start hua B shift
         if start_local.time() >= dt_time(20, 30):
-            end_naive = datetime.combine(
-                date + timedelta(days=1),
-                dt_time(8, 0)
-            )
+            end_naive = datetime.combine(date + timedelta(days=1), dt_time(8, 0))
 
         # Midnight ke baad assignment hua
         else:
-            end_naive = datetime.combine(
-                date,
-                dt_time(8, 0)
-            )
+            end_naive = datetime.combine(date, dt_time(8, 0))
 
     else:
         return None
 
-    return timezone.make_aware(
-        end_naive,
-        tz
-    )
+    return timezone.make_aware(end_naive, tz)
 
 
 PLANT_DATA_TABLES = {
@@ -5691,10 +5706,7 @@ def get_operator_last_count_time(
         return last_count
 
     except Exception as e:
-        print(
-            f"❌ Last count error | "
-            f"{plant} | M{machine_no} | {e}"
-        )
+        print(f"❌ Last count error | " f"{plant} | M{machine_no} | {e}")
         return None
 
 
@@ -5711,22 +5723,16 @@ def close_expired_operator_assignments(plant=None):
 
     now = timezone.now()
 
-    active_assignments = OperatorAssignment.objects.filter(
-        is_current=True
-    )
+    active_assignments = OperatorAssignment.objects.filter(is_current=True)
 
     if plant:
-        active_assignments = active_assignments.filter(
-            plant=plant
-        )
+        active_assignments = active_assignments.filter(plant=plant)
 
     completed_count = 0
 
     for assignment in active_assignments:
 
-        shift_end = get_assignment_shift_end(
-            assignment
-        )
+        shift_end = get_assignment_shift_end(assignment)
 
         if not shift_end:
             continue
@@ -5790,9 +5796,7 @@ def end_operator_shift(request):
                 status=400,
             )
 
-        completed_count = close_expired_operator_assignments(
-            plant=plant
-        )
+        completed_count = close_expired_operator_assignments(plant=plant)
 
         still_active = OperatorAssignment.objects.filter(
             plant=plant,
@@ -6644,9 +6648,7 @@ from .models import Operator
 @api_view(["GET"])
 def get_operators_by_plant(request):
     try:
-        plant = str(
-            request.GET.get("plant") or ""
-        ).strip().lower()
+        plant = str(request.GET.get("plant") or "").strip().lower()
 
         if plant not in ["plant_1", "plant_2"]:
             return Response(
@@ -6658,9 +6660,7 @@ def get_operators_by_plant(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        search = str(
-            request.GET.get("q") or ""
-        ).strip()
+        search = str(request.GET.get("q") or "").strip()
 
         operators = Operator.objects.filter(
             plant=plant,
@@ -6669,13 +6669,10 @@ def get_operators_by_plant(request):
 
         if search:
             operators = operators.filter(
-                Q(name__icontains=search) |
-                Q(employee_code__icontains=search)
+                Q(name__icontains=search) | Q(employee_code__icontains=search)
             )
 
-        operators = operators.order_by(
-            Lower("name")
-        ).values(
+        operators = operators.order_by(Lower("name")).values(
             "id",
             "name",
             "employee_code",
@@ -6695,10 +6692,7 @@ def get_operators_by_plant(request):
         )
 
     except Exception as e:
-        print(
-            f"❌ Error fetching operators: {e}",
-            flush=True
-        )
+        print(f"❌ Error fetching operators: {e}", flush=True)
 
         return Response(
             {
@@ -6713,24 +6707,16 @@ def get_operators_by_plant(request):
 @api_view(["POST"])
 def add_operator(request):
     try:
-        name = str(
-            request.data.get("name") or ""
-        ).strip()
+        name = str(request.data.get("name") or "").strip()
 
-        plant = str(
-            request.data.get("plant") or ""
-        ).strip().lower()
+        plant = str(request.data.get("plant") or "").strip().lower()
 
-        employee_code = request.data.get(
-            "employee_code"
-        )
+        employee_code = request.data.get("employee_code")
 
         # IMPORTANT:
         # "", spaces and 0 should not be stored.
         if employee_code is not None:
-            employee_code = str(
-                employee_code
-            ).strip()
+            employee_code = str(employee_code).strip()
 
         if not employee_code or employee_code == "0":
             employee_code = None
@@ -6783,15 +6769,11 @@ def add_operator(request):
         return Response(
             {
                 "success": True,
-                "message": (
-                    f"{name} added successfully."
-                ),
+                "message": (f"{name} added successfully."),
                 "operator": {
                     "id": operator.id,
                     "name": operator.name,
-                    "employee_code": (
-                        operator.employee_code
-                    ),
+                    "employee_code": (operator.employee_code),
                     "plant": operator.plant,
                 },
             },
@@ -6799,10 +6781,7 @@ def add_operator(request):
         )
 
     except Exception as e:
-        print(
-            f"❌ Error adding operator: {e}",
-            flush=True
-        )
+        print(f"❌ Error adding operator: {e}", flush=True)
 
         return Response(
             {
@@ -6811,8 +6790,8 @@ def add_operator(request):
             },
             status=500,
         )
-        
-        
+
+
 @api_view(["GET"])
 def get_machines_by_plant(request):
     """Get machine numbers based on plant"""
@@ -6958,10 +6937,7 @@ def save_operator_assignment(request):
 
         # Same operator is already on the same machine:
         # do not create a duplicate row.
-        if (
-            existing_machine
-            and existing_machine.operator_id == operator_id
-        ):
+        if existing_machine and existing_machine.operator_id == operator_id:
             return Response(
                 {
                     "success": True,
@@ -7020,8 +6996,7 @@ def save_operator_assignment(request):
                 existing_operator
                 and operator_id != 0
                 and (
-                    not existing_machine
-                    or existing_operator.id != existing_machine.id
+                    not existing_machine or existing_operator.id != existing_machine.id
                 )
             ):
                 existing_operator.status = "Transferred"
@@ -7082,25 +7057,17 @@ def is_machine_online_for_assignment(plant, machine_no):
     machine_no = int(machine_no)
 
     if plant == "plant_1":
-        from apps.mqtt.simple_plant1 import (
-            PLANT1_EXACT_REQUIREMENT_STATE as state
-        )
+        from apps.mqtt.simple_plant1 import PLANT1_EXACT_REQUIREMENT_STATE as state
 
     elif plant == "plant_2":
-        from apps.mqtt.simple_plant2 import (
-            PLANT2_EXACT_REQUIREMENT_STATE as state
-        )
+        from apps.mqtt.simple_plant2 import PLANT2_EXACT_REQUIREMENT_STATE as state
 
     else:
         return False
 
-    status_info = state.get_machine_status(
-        machine_no
-    )
+    status_info = state.get_machine_status(machine_no)
 
-    return bool(
-        status_info.get("machine_on")
-    )
+    return bool(status_info.get("machine_on"))
 
 
 @api_view(["GET"])
@@ -7561,7 +7528,9 @@ from django.db import connection
 from django.views.decorators.cache import never_cache
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
-@api_view(['GET'])
+
+
+@api_view(["GET"])
 def get_operator_timeline(request):
     plant = request.GET.get("plant")  # 'plant_1' or 'plant_2'
     machine_no = request.GET.get("machine_no")
@@ -7573,20 +7542,20 @@ def get_operator_timeline(request):
 
     # Fetch operators assigned to this specific plant and machine on the selected date
     assignments = OperatorAssignment.objects.filter(
-        plant=plant,
-        machine_no=machine_no,
-        start_time__date=target_date
+        plant=plant, machine_no=machine_no, start_time__date=target_date
     )
-    
-    if shift != 'ALL':
+
+    if shift != "ALL":
         assignments = assignments.filter(shift=shift)
-        
+
     assignments = assignments.order_by("start_time")
 
     timeline_data = []
-    
+
     # Table name decide karna plant ke hisaab se
-    table_name = "live_data.plant1_data" if plant == "plant_1" else "live_data.plant2_data"
+    table_name = (
+        "live_data.plant1_data" if plant == "plant_1" else "live_data.plant2_data"
+    )
 
     for assign in assignments:
         # Frontend API response ke liye original timezone-aware time preserve karna
@@ -7603,7 +7572,7 @@ def get_operator_timeline(request):
             start_t_local = timezone.localtime(start_t).replace(tzinfo=None)
         else:
             start_t_local = start_t
-            
+
         if end_t and timezone.is_aware(end_t):
             end_t_local = timezone.localtime(end_t).replace(tzinfo=None)
         else:
@@ -7613,59 +7582,68 @@ def get_operator_timeline(request):
         production_count = 0
         try:
             with connection.cursor() as cursor:
-                cursor.execute(f"""
+                cursor.execute(
+                    f"""
                     SELECT COALESCE(SUM(count), 0) 
                     FROM {table_name}
                     WHERE machine_no = %s 
                     AND timestamp >= %s 
                     AND timestamp <= %s
-                """, [str(machine_no), start_t_local, end_t_local])
+                """,
+                    [str(machine_no), start_t_local, end_t_local],
+                )
                 row = cursor.fetchone()
                 production_count = int(row[0]) if row else 0
         except Exception as e:
             print(f"Error fetching production count: {e}")
 
-        timeline_data.append({
-            "id": assign.id,
-            "plant": assign.plant,
-            "operator_name": assign.operator_name,
-            "machine_no": assign.machine_no,
-            "shift": assign.shift,
-            # Sending ISO formatted strings for the frontend to parse easily
-            "start_time": orig_start_t.isoformat() if orig_start_t else None,
-            "end_time": orig_end_t.isoformat() if orig_end_t else None,
-            "is_current": assign.is_current,
-            "production_count": production_count,
-        })
+        timeline_data.append(
+            {
+                "id": assign.id,
+                "plant": assign.plant,
+                "operator_name": assign.operator_name,
+                "machine_no": assign.machine_no,
+                "shift": assign.shift,
+                # Sending ISO formatted strings for the frontend to parse easily
+                "start_time": orig_start_t.isoformat() if orig_start_t else None,
+                "end_time": orig_end_t.isoformat() if orig_end_t else None,
+                "is_current": assign.is_current,
+                "production_count": production_count,
+            }
+        )
 
     return JsonResponse({"success": True, "timeline": timeline_data})
+
+
 # ==========================================
 # HELPER FUNCTIONS
 # ==========================================
 
+
 def format_time_duration(minutes):
     if not minutes or minutes == 0:
         return "0 mins"
-    
+
     hours = int(minutes // 60)
     remaining_mins = minutes % 60
     m = int(remaining_mins)
     s = int(round((remaining_mins - m) * 60))
-    
+
     if s == 60:
         s = 0
         m += 1
     if m == 60:
         m = 0
         hours += 1
-        
+
     if hours > 0:
         return f"{hours}hr {m}min {s} sec"
     else:
         if s > 0:
             return f"{m}min {s} sec"
         return f"{m} mins"
- 
+
+
 def get_plant_table(plant_code):
     """Returns the database table name and total machine count for the given plant."""
     if plant_code == "plant2":
@@ -7673,12 +7651,14 @@ def get_plant_table(plant_code):
     # Default to Plant 1
     return "live_data.plant1_data", 57
 
+
 def get_plant_location_name(plant_code):
     return "Plant 1" if plant_code == "plant1" else "Plant 2"
 
+
 def get_time_boundaries(year, month, period, target_date_str=None, shift="fullday"):
     now = datetime.now()
-    
+
     if target_date_str:
         try:
             base_date = datetime.strptime(target_date_str, "%Y-%m-%d")
@@ -7692,19 +7672,23 @@ def get_time_boundaries(year, month, period, target_date_str=None, shift="fullda
     if period == "today":
         group_by = "EXTRACT(HOUR FROM timestamp)"
         ideal_group_by = "EXTRACT(HOUR FROM ideal_start_at AT TIME ZONE 'Asia/Kolkata')"
-        
+
         if shift == "shiftA":
             start_date = base_date.replace(hour=8, minute=30, second=0, microsecond=0)
             end_date = base_date.replace(hour=20, minute=0, second=0, microsecond=0)
         elif shift == "shiftB":
             start_date = base_date.replace(hour=20, minute=30, second=0, microsecond=0)
-            end_date = (base_date + timedelta(days=1)).replace(hour=8, minute=0, second=0, microsecond=0)
+            end_date = (base_date + timedelta(days=1)).replace(
+                hour=8, minute=0, second=0, microsecond=0
+            )
         else:
             start_date = base_date.replace(hour=0, minute=0, second=0, microsecond=0)
             end_date = start_date + timedelta(days=1)
-            
+
     elif period == "weekly":
-        end_date = base_date.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        end_date = base_date.replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ) + timedelta(days=1)
         start_date = end_date - timedelta(days=7)
         group_by = "EXTRACT(DAY FROM timestamp)"
         ideal_group_by = "EXTRACT(DAY FROM ideal_start_at AT TIME ZONE 'Asia/Kolkata')"
@@ -7712,8 +7696,10 @@ def get_time_boundaries(year, month, period, target_date_str=None, shift="fullda
         start_date = datetime(year, 1, 1)
         end_date = datetime(year + 1, 1, 1)
         group_by = "EXTRACT(MONTH FROM timestamp)"
-        ideal_group_by = "EXTRACT(MONTH FROM ideal_start_at AT TIME ZONE 'Asia/Kolkata')"
-    else: # default 'monthly'
+        ideal_group_by = (
+            "EXTRACT(MONTH FROM ideal_start_at AT TIME ZONE 'Asia/Kolkata')"
+        )
+    else:  # default 'monthly'
         start_date = datetime(year, month, 1)
         if month == 12:
             end_date = datetime(year + 1, 1, 1)
@@ -7721,26 +7707,27 @@ def get_time_boundaries(year, month, period, target_date_str=None, shift="fullda
             end_date = datetime(year, month + 1, 1)
         group_by = "EXTRACT(DAY FROM timestamp)"
         ideal_group_by = "EXTRACT(DAY FROM ideal_start_at AT TIME ZONE 'Asia/Kolkata')"
-        
+
     return start_date, end_date, group_by, ideal_group_by
+
 
 def generate_expected_keys(period, start_date, end_date, year, month, shift="fullday"):
     expected_keys = []
-    if period == 'today':
-        if shift == 'shiftA':
+    if period == "today":
+        if shift == "shiftA":
             expected_keys = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
-        elif shift == 'shiftB':
+        elif shift == "shiftB":
             expected_keys = [20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6, 7]
         else:
-            expected_keys = list(range(24)) 
-    elif period == 'weekly':
+            expected_keys = list(range(24))
+    elif period == "weekly":
         curr = start_date
         while curr < end_date:
             expected_keys.append(curr.day)
             curr += timedelta(days=1)
-    elif period == 'yearly':
-        expected_keys = list(range(1, 13)) 
-    else: 
+    elif period == "yearly":
+        expected_keys = list(range(1, 13))
+    else:
         days_in_month = calendar.monthrange(year, month)[1]
         expected_keys = list(range(1, days_in_month + 1))
     return expected_keys
@@ -7749,40 +7736,52 @@ def generate_expected_keys(period, start_date, end_date, year, month, shift="ful
 # ==========================================
 # CORE FIX: Python-Side Time Distribution
 # ==========================================
-def distribute_segments_per_machine(segments, start_date, end_date, period, expected_keys):
+def distribute_segments_per_machine(
+    segments, start_date, end_date, period, expected_keys
+):
     """
     Distributes raw segment time evenly across hours/days and mathematically limits
     them so 1 hour block CANNOT exceed 60 minutes and 1 day CANNOT exceed 1440 mins.
     """
     machine_dict = {}
-    
+
     for row in segments:
         m_no = row[0]
         mode = row[1]
         start_dt = row[2]
         duration_sec = row[3]
-        
+
         if not duration_sec or float(duration_sec) <= 0:
             continue
-            
+
         # Strip timezone to ensure proper bounding calculation
-        start_dt = start_dt.replace(tzinfo=None) if getattr(start_dt, 'tzinfo', None) else start_dt
+        start_dt = (
+            start_dt.replace(tzinfo=None)
+            if getattr(start_dt, "tzinfo", None)
+            else start_dt
+        )
         end_dt = start_dt + timedelta(seconds=float(duration_sec))
-        
+
         # Bound segment strictly inside the requested global limits
         curr_start = max(start_dt, start_date)
         curr_end = min(end_dt, end_date)
-        
+
         if m_no not in machine_dict:
-            machine_dict[m_no] = {key: {"idle": 0.0, "shutdown": 0.0} for key in expected_keys}
-            
+            machine_dict[m_no] = {
+                key: {"idle": 0.0, "shutdown": 0.0} for key in expected_keys
+            }
+
         while curr_start < curr_end:
             if period == "today":
                 key = curr_start.hour
-                next_bound = (curr_start + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+                next_bound = (curr_start + timedelta(hours=1)).replace(
+                    minute=0, second=0, microsecond=0
+                )
             elif period in ("monthly", "weekly"):
                 key = curr_start.day
-                next_bound = (curr_start + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                next_bound = (curr_start + timedelta(days=1)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
             elif period == "yearly":
                 key = curr_start.month
                 if key == 12:
@@ -7791,21 +7790,21 @@ def distribute_segments_per_machine(segments, start_date, end_date, period, expe
                     next_bound = datetime(curr_start.year, curr_start.month + 1, 1)
             else:
                 break
-            
+
             chunk_end = min(curr_end, next_bound)
             chunk_duration_mins = (chunk_end - curr_start).total_seconds() / 60.0
-            
+
             if key in machine_dict[m_no]:
-                if mode == 'ONLINE':
+                if mode == "ONLINE":
                     machine_dict[m_no][key]["idle"] += chunk_duration_mins
-                elif mode == 'OFFLINE':
+                elif mode == "OFFLINE":
                     machine_dict[m_no][key]["shutdown"] += chunk_duration_mins
-                    
+
             curr_start = chunk_end
 
     # Finally, Aggregate and strictly CAP per block
     final_aggregated = {key: {"idle": 0.0, "shutdown": 0.0} for key in expected_keys}
-    
+
     for m_no, m_data in machine_dict.items():
         for key in m_data:
             # Mathematical Caps
@@ -7814,7 +7813,11 @@ def distribute_segments_per_machine(segments, start_date, end_date, period, expe
             elif period in ("monthly", "weekly"):
                 max_mins = 1440.0
             elif period == "yearly":
-                days_in_month = calendar.monthrange(start_date.year, key)[1] if hasattr(start_date, 'year') else 31
+                days_in_month = (
+                    calendar.monthrange(start_date.year, key)[1]
+                    if hasattr(start_date, "year")
+                    else 31
+                )
                 max_mins = days_in_month * 1440.0
             else:
                 max_mins = 1440.0
@@ -7825,7 +7828,7 @@ def distribute_segments_per_machine(segments, start_date, end_date, period, expe
                 scale = max_mins / total
                 m_data[key]["idle"] *= scale
                 m_data[key]["shutdown"] *= scale
-                
+
             final_aggregated[key]["idle"] += m_data[key]["idle"]
             final_aggregated[key]["shutdown"] += m_data[key]["shutdown"]
 
@@ -7835,6 +7838,7 @@ def distribute_segments_per_machine(segments, start_date, end_date, period, expe
 # ==========================================
 # APIs
 # ==========================================
+
 
 @never_cache
 @api_view(["GET"])
@@ -7850,6 +7854,7 @@ def plant_wise_total(request):
     except Exception as e:
         return Response({"success": False, "error": str(e)}, status=500)
 
+
 @never_cache
 @api_view(["GET"])
 def date_range(request):
@@ -7862,18 +7867,25 @@ def date_range(request):
             row = cursor.fetchone()
 
         first_date = row[0].strftime("%Y-%m-%d") if row[0] else "2024-01-01"
-        last_date = row[1].strftime("%Y-%m-%d") if row[1] else datetime.now().strftime("%Y-%m-%d")
+        last_date = (
+            row[1].strftime("%Y-%m-%d")
+            if row[1]
+            else datetime.now().strftime("%Y-%m-%d")
+        )
 
-        return Response({"success": True, "first_date": first_date, "last_date": last_date})
+        return Response(
+            {"success": True, "first_date": first_date, "last_date": last_date}
+        )
     except Exception as e:
         return Response({"success": False, "error": str(e)}, status=500)
+
 
 @never_cache
 @api_view(["GET"])
 def realtime_dashboard(request):
     plant = request.GET.get("plant", "plant1")
     table_name, total_machines = get_plant_table(plant)
-    
+
     today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     tomorrow_start = today_start + timedelta(days=1)
     today_str = datetime.now().strftime("%Y-%m-%d")
@@ -7886,17 +7898,20 @@ def realtime_dashboard(request):
             )
             row = cursor.fetchone()
 
-        return Response({
-            "success": True,
-            "summary": {
-                "active_machines": row[0] or 0,
-                "total_machines": total_machines,
-                "total_production": row[1] or 0,
-                "date": today_str,
-            },
-        })
+        return Response(
+            {
+                "success": True,
+                "summary": {
+                    "active_machines": row[0] or 0,
+                    "total_machines": total_machines,
+                    "total_production": row[1] or 0,
+                    "date": today_str,
+                },
+            }
+        )
     except Exception as e:
         return Response({"success": False, "error": str(e)}, status=500)
+
 
 @never_cache
 @api_view(["GET"])
@@ -7911,8 +7926,10 @@ def monthly_summary(request):
     table_name, _ = get_plant_table(plant)
     plant_location = get_plant_location_name(plant)
 
-    start_date, end_date, group_by, ideal_group_by = get_time_boundaries(year, month, period, target_date_str, shift)
-    
+    start_date, end_date, group_by, ideal_group_by = get_time_boundaries(
+        year, month, period, target_date_str, shift
+    )
+
     if target_date_str:
         try:
             base = datetime.strptime(target_date_str, "%Y-%m-%d")
@@ -7920,7 +7937,9 @@ def monthly_summary(request):
         except ValueError:
             pass
 
-    expected_keys = generate_expected_keys(period, start_date, end_date, year, month, shift)
+    expected_keys = generate_expected_keys(
+        period, start_date, end_date, year, month, shift
+    )
 
     try:
         with connection.cursor() as cursor:
@@ -7952,16 +7971,20 @@ def monthly_summary(request):
             )
             idle_segments = cursor.fetchall()
 
-        db_data = {key: {"prod": 0, "idle": 0.0, "shutdown": 0.0} for key in expected_keys}
-        
+        db_data = {
+            key: {"prod": 0, "idle": 0.0, "shutdown": 0.0} for key in expected_keys
+        }
+
         for row in prod_results:
             key = int(row[0]) if row[0] is not None else -1
             if key in db_data:
                 db_data[key]["prod"] += row[1] or 0
-                
+
         # Send raw segments to the Python distributer for overlap calculation and capping
-        distributed_idle = distribute_segments_per_machine(idle_segments, start_date, end_date, period, expected_keys)
-        
+        distributed_idle = distribute_segments_per_machine(
+            idle_segments, start_date, end_date, period, expected_keys
+        )
+
         for key in expected_keys:
             db_data[key]["idle"] = round(distributed_idle[key]["idle"], 2)
             db_data[key]["shutdown"] = round(distributed_idle[key]["shutdown"], 2)
@@ -7975,42 +7998,56 @@ def monthly_summary(request):
             prod = db_data[key]["prod"]
             idle = db_data[key]["idle"]
             shutdown = db_data[key]["shutdown"]
-            
+
             has_data = prod > 0 or idle > 0 or shutdown > 0
             if has_data:
                 days_with_data += 1
-                
+
             total_prod += prod
-            total_idle_and_shutdown_mins += (idle + shutdown)
+            total_idle_and_shutdown_mins += idle + shutdown
 
             name_label = str(key)
-            if period == "today": name_label = f"{key}:00"
-            elif period == "yearly": name_label = calendar.month_abbr[key]
-            else: name_label = f"Day {key}"
+            if period == "today":
+                name_label = f"{key}:00"
+            elif period == "yearly":
+                name_label = calendar.month_abbr[key]
+            else:
+                name_label = f"Day {key}"
 
-            daily_breakdown.append({
-                "day": key,
-                "name": name_label,
-                "production": prod,
-                "idle_minutes": idle,
-                "shutdown_minutes": shutdown,
-                "has_data": has_data,
-            })
+            daily_breakdown.append(
+                {
+                    "day": key,
+                    "name": name_label,
+                    "production": prod,
+                    "idle_minutes": idle,
+                    "shutdown_minutes": shutdown,
+                    "has_data": has_data,
+                }
+            )
 
-        return Response({
-            "success": True,
-            "month_name": calendar.month_name[month] if period == "monthly" else period.capitalize(),
-            "summary": {
-                "total_production": total_prod,
-                "total_idle_hours": round(total_idle_and_shutdown_mins / 60, 1), 
-                "days_with_data": days_with_data,
-                "days_in_month": len(expected_keys),
-                "coverage": round((days_with_data / max(len(expected_keys), 1)) * 100, 1),
-            },
-            "daily_breakdown": daily_breakdown,
-        })
+        return Response(
+            {
+                "success": True,
+                "month_name": (
+                    calendar.month_name[month]
+                    if period == "monthly"
+                    else period.capitalize()
+                ),
+                "summary": {
+                    "total_production": total_prod,
+                    "total_idle_hours": round(total_idle_and_shutdown_mins / 60, 1),
+                    "days_with_data": days_with_data,
+                    "days_in_month": len(expected_keys),
+                    "coverage": round(
+                        (days_with_data / max(len(expected_keys), 1)) * 100, 1
+                    ),
+                },
+                "daily_breakdown": daily_breakdown,
+            }
+        )
     except Exception as e:
         return Response({"success": False, "error": str(e)}, status=500)
+
 
 @never_cache
 @api_view(["GET"])
@@ -8020,22 +8057,26 @@ def machine_analysis(request):
     month = int(request.GET.get("month", datetime.now().month))
     year = int(request.GET.get("year", datetime.now().year))
     period = request.GET.get("period", "monthly")
-    target_date_str = request.GET.get("date") 
-    shift = request.GET.get("shift", "fullday") 
+    target_date_str = request.GET.get("date")
+    shift = request.GET.get("shift", "fullday")
 
     table_name, _ = get_plant_table(plant)
     plant_location = get_plant_location_name(plant)
 
-    start_date, end_date, group_by, ideal_group_by = get_time_boundaries(year, month, period, target_date_str, shift)
-    
+    start_date, end_date, group_by, ideal_group_by = get_time_boundaries(
+        year, month, period, target_date_str, shift
+    )
+
     if target_date_str:
         try:
             base = datetime.strptime(target_date_str, "%Y-%m-%d")
             year, month = base.year, base.month
         except ValueError:
             pass
-            
-    expected_keys = generate_expected_keys(period, start_date, end_date, year, month, shift)
+
+    expected_keys = generate_expected_keys(
+        period, start_date, end_date, year, month, shift
+    )
 
     try:
         with connection.cursor() as cursor:
@@ -8067,16 +8108,20 @@ def machine_analysis(request):
             )
             idle_segments = cursor.fetchall()
 
-        db_data = {key: {"prod": 0, "idle": 0.0, "shutdown": 0.0} for key in expected_keys}
-        
+        db_data = {
+            key: {"prod": 0, "idle": 0.0, "shutdown": 0.0} for key in expected_keys
+        }
+
         for row in prod_results:
             key = int(row[0]) if row[0] is not None else -1
             if key in db_data:
                 db_data[key]["prod"] += row[1] or 0
-                
+
         # Send raw segments to the Python distributer for accurate time bounding
-        distributed_idle = distribute_segments_per_machine(idle_segments, start_date, end_date, period, expected_keys)
-        
+        distributed_idle = distribute_segments_per_machine(
+            idle_segments, start_date, end_date, period, expected_keys
+        )
+
         for key in expected_keys:
             db_data[key]["idle"] = round(distributed_idle[key]["idle"], 2)
             db_data[key]["shutdown"] = round(distributed_idle[key]["shutdown"], 2)
@@ -8096,80 +8141,93 @@ def machine_analysis(request):
             prod = db_data[key]["prod"]
             idle = db_data[key]["idle"]
             shutdown = db_data[key]["shutdown"]
-            
+
             has_data = prod > 0 or idle > 0 or shutdown > 0
             if has_data:
                 active_days += 1
-                
+
             total_prod += prod
             total_idle_mins += idle
             total_shutdown_mins += shutdown
 
             name_label = str(key)
-            if period == "today": name_label = f"{key}:00"
-            elif period == "yearly": name_label = calendar.month_abbr[key]
-            else: name_label = f"Day {key}"
+            if period == "today":
+                name_label = f"{key}:00"
+            elif period == "yearly":
+                name_label = calendar.month_abbr[key]
+            else:
+                name_label = f"Day {key}"
 
             if prod > peak_prod_count:
                 peak_prod_count = prod
                 peak_prod_time = name_label
-                
+
             if idle > peak_idle_mins:
                 peak_idle_mins = idle
                 peak_idle_time = name_label
 
-            daily_breakdown.append({
-                "day": key,
-                "name": name_label,
-                "production": prod,
-                "idle_minutes": idle,
-                "shutdown_minutes": shutdown,
-                "has_data": has_data,
-                "status": "Active" if has_data else "Offline",
-            })
+            daily_breakdown.append(
+                {
+                    "day": key,
+                    "name": name_label,
+                    "production": prod,
+                    "idle_minutes": idle,
+                    "shutdown_minutes": shutdown,
+                    "has_data": has_data,
+                    "status": "Active" if has_data else "Offline",
+                }
+            )
 
         total_days = max(len(expected_keys), 1)
 
-        return Response({
-            "success": True,
-            "machine_info": {
-                "machine_no": machine_no,
-                "machine_id": f"M-{str(machine_no).zfill(2)}",
-                "month_name": calendar.month_name[month] if period == "monthly" else period.capitalize(),
-                "days_in_month": total_days,
-                "period_type": period
-            },
-            "key_insights": {
-                "peak_production": {
-                    "count": peak_prod_count,
-                    "time": peak_prod_time
+        return Response(
+            {
+                "success": True,
+                "machine_info": {
+                    "machine_no": machine_no,
+                    "machine_id": f"M-{str(machine_no).zfill(2)}",
+                    "month_name": (
+                        calendar.month_name[month]
+                        if period == "monthly"
+                        else period.capitalize()
+                    ),
+                    "days_in_month": total_days,
+                    "period_type": period,
                 },
-                "total_production": total_prod,
-                "peak_idle": {
-                    "formatted_time": format_time_duration(peak_idle_mins),
-                    "time": peak_idle_time
+                "key_insights": {
+                    "peak_production": {
+                        "count": peak_prod_count,
+                        "time": peak_prod_time,
+                    },
+                    "total_production": total_prod,
+                    "peak_idle": {
+                        "formatted_time": format_time_duration(peak_idle_mins),
+                        "time": peak_idle_time,
+                    },
+                    "offline_detected": {
+                        "formatted_time": format_time_duration(total_shutdown_mins),
+                        "raw_mins": total_shutdown_mins,
+                    },
                 },
-                "offline_detected": {
-                    "formatted_time": format_time_duration(total_shutdown_mins),
-                    "raw_mins": total_shutdown_mins
-                }
-            },
-            "production_summary": {
-                "total_production": total_prod,
-                "average_daily": round(total_prod / active_days, 1) if active_days > 0 else 0,
-            },
-            "idle_summary": {
-                "total_idle_hours": round(total_idle_mins / 60, 1),
-                "total_shutdown_hours": round(total_shutdown_mins / 60, 1),
-            },
-            "machine_status": {
-                "active_days": active_days,
-                "inactive_days": total_days - active_days,
-                "active_percentage": round((active_days / total_days) * 100, 1),
-                "status": "Operational" if active_days > 0 else "Offline",
-            },
-            "daily_breakdown": daily_breakdown,
-        })
+                "production_summary": {
+                    "total_production": total_prod,
+                    "average_daily": (
+                        round(total_prod / active_days, 1) if active_days > 0 else 0
+                    ),
+                },
+                "idle_summary": {
+                    "total_idle_hours": round(total_idle_mins / 60, 1),
+                    "total_shutdown_hours": round(total_shutdown_mins / 60, 1),
+                },
+                "machine_status": {
+                    "active_days": active_days,
+                    "inactive_days": total_days - active_days,
+                    "active_percentage": round((active_days / total_days) * 100, 1),
+                    "status": "Operational" if active_days > 0 else "Offline",
+                },
+                "daily_breakdown": daily_breakdown,
+            }
+        )
     except Exception as e:
         return Response({"success": False, "error": str(e)}, status=500)
 
@@ -8180,11 +8238,11 @@ def machine_wise(request):
     plant = request.GET.get("plant", "plant1")
     month = int(request.GET.get("month", datetime.now().month))
     year = int(request.GET.get("year", datetime.now().year))
-    
+
     table_name, total_machines = get_plant_table(plant)
     plant_location = get_plant_location_name(plant)
-    
-    start_date, end_date, _, _ = get_time_boundaries(year, month, "monthly") 
+
+    start_date, end_date, _, _ = get_time_boundaries(year, month, "monthly")
 
     try:
         with connection.cursor() as cursor:
@@ -8220,35 +8278,40 @@ def machine_wise(request):
         for row in prod_results:
             m_no = int(row[0])
             db_data[m_no] = {"prod": row[1] or 0, "idle": 0.0, "shutdown": 0.0}
-            
+
         # Overlap Calculation per Machine
         for row in idle_segments:
             m_no = int(row[0])
             mode = row[1]
             start_dt = row[2]
             duration_sec = row[3]
-            
-            if not duration_sec or float(duration_sec) <= 0: continue
-            
-            start_dt = start_dt.replace(tzinfo=None) if getattr(start_dt, 'tzinfo', None) else start_dt
+
+            if not duration_sec or float(duration_sec) <= 0:
+                continue
+
+            start_dt = (
+                start_dt.replace(tzinfo=None)
+                if getattr(start_dt, "tzinfo", None)
+                else start_dt
+            )
             end_dt = start_dt + timedelta(seconds=float(duration_sec))
-            
+
             curr_start = max(start_dt, start_date)
             curr_end = min(end_dt, end_date)
-            
+
             if curr_start < curr_end:
                 overlap_mins = (curr_end - curr_start).total_seconds() / 60.0
                 if m_no not in db_data:
                     db_data[m_no] = {"prod": 0, "idle": 0.0, "shutdown": 0.0}
-                    
-                if mode == 'ONLINE':
+
+                if mode == "ONLINE":
                     db_data[m_no]["idle"] += overlap_mins
-                elif mode == 'OFFLINE':
+                elif mode == "OFFLINE":
                     db_data[m_no]["shutdown"] += overlap_mins
 
         # Global Cap for the whole selected period for each Machine
         max_period_mins = (end_date - start_date).total_seconds() / 60.0
-        
+
         machine_data = []
         for m_no, data in db_data.items():
             total = data["idle"] + data["shutdown"]
@@ -8256,7 +8319,7 @@ def machine_wise(request):
                 scale = max_period_mins / total
                 data["idle"] *= scale
                 data["shutdown"] *= scale
-                
+
             machine_data.append(
                 {
                     "machine_no": m_no,
@@ -8265,13 +8328,12 @@ def machine_wise(request):
                     "shutdown_minutes": round(data["shutdown"], 2),
                 }
             )
-            
+
         machine_data = sorted(machine_data, key=lambda x: x["machine_no"])
 
         return Response({"success": True, "data": machine_data})
     except Exception as e:
         return Response({"success": False, "error": str(e)}, status=500)
-
 
 
 @never_cache
@@ -10463,6 +10525,7 @@ def attendance_employee_calendar(request, paycode):
             {"success": False, "message": str(e), "records": []}, status=500
         )
 
+
 @never_cache
 @api_view(["GET"])
 def machine_tool_and_height_history(request):
@@ -10482,12 +10545,18 @@ def machine_tool_and_height_history(request):
         from django.db import connection
         from rest_framework.response import Response
 
-        plant_param = str(request.GET.get("plant_no") or request.GET.get("plant") or "1").strip().lower()
+        plant_param = (
+            str(request.GET.get("plant_no") or request.GET.get("plant") or "1")
+            .strip()
+            .lower()
+        )
         plant_no = 2 if "2" in plant_param else 1
         machine_no = str(request.GET.get("machine_no", "")).strip()
 
         if not machine_no:
-            return Response({"success": False, "error": "machine_no is required"}, status=400)
+            return Response(
+                {"success": False, "error": "machine_no is required"}, status=400
+            )
 
         ist_tz = pytz.timezone("Asia/Kolkata")
         now_ist = datetime.now(ist_tz)
@@ -10508,7 +10577,9 @@ def machine_tool_and_height_history(request):
             days_int = max(1, int(days_param))
             if days_int == 1:
                 # 1 Day = Today from 00:00:00
-                start_dt = ist_tz.localize(datetime.combine(now_ist.date(), time(0, 0, 0)))
+                start_dt = ist_tz.localize(
+                    datetime.combine(now_ist.date(), time(0, 0, 0))
+                )
                 filter_label = "Today"
             else:
                 # Last N days (including today)
@@ -10530,7 +10601,9 @@ def machine_tool_and_height_history(request):
         start_str_tz = start_dt.strftime("%Y-%m-%d %H:%M:%S+05:30")
         end_str_tz = end_dt.strftime("%Y-%m-%d %H:%M:%S+05:30")
 
-        data_table = "live_data.plant1_data" if plant_no == 1 else "live_data.plant2_data"
+        data_table = (
+            "live_data.plant1_data" if plant_no == 1 else "live_data.plant2_data"
+        )
 
         # Pre-compiled Regex for O(1) parsing speed
         re_from_height = re.compile(r"from\s+([0-9.]+)", re.IGNORECASE)
@@ -10601,7 +10674,7 @@ def machine_tool_and_height_history(request):
                 [plant_no, machine_no, start_str_tz, end_str_tz],
             )
             rows = cursor.fetchall()
-                                                                                                                       
+
         tool_changes = []
         shut_height_changes = []
         last_seen_tool_id = None
@@ -10610,7 +10683,9 @@ def machine_tool_and_height_history(request):
             details_str = str(details or "")
 
             # Ignore invalid/dummy readings
-            if event_type == "SHUT_HEIGHT_CHANGE" and ("1.01" in details_str or "0.01" in details_str):
+            if event_type == "SHUT_HEIGHT_CHANGE" and (
+                "1.01" in details_str or "0.01" in details_str
+            ):
                 continue
 
             if ts_obj.tzinfo is None:
@@ -10669,9 +10744,22 @@ def machine_tool_and_height_history(request):
 
                 # Smart Check: Agar SHUT_HEIGHT_CHANGE ke andar Tool ID change huyi hai
                 if extracted_tid and extracted_tid != last_seen_tool_id:
-                    prev_meta = get_cached_tool_meta(last_seen_tool_id) if last_seen_tool_id else {}
-                    prev_name = prev_meta.get("tool_name") or prev_meta.get("part_name") or last_seen_tool_id or "Previous Tool"
-                    curr_name = tool_meta.get("tool_name") or tool_meta.get("part_name") or extracted_tid
+                    prev_meta = (
+                        get_cached_tool_meta(last_seen_tool_id)
+                        if last_seen_tool_id
+                        else {}
+                    )
+                    prev_name = (
+                        prev_meta.get("tool_name")
+                        or prev_meta.get("part_name")
+                        or last_seen_tool_id
+                        or "Previous Tool"
+                    )
+                    curr_name = (
+                        tool_meta.get("tool_name")
+                        or tool_meta.get("part_name")
+                        or extracted_tid
+                    )
 
                     tc_from_sh = {
                         **base_event,
@@ -10696,19 +10784,21 @@ def machine_tool_and_height_history(request):
         if current_tool["tool_id"] == "N/A" and last_seen_tool_id:
             current_tool.update(get_cached_tool_meta(last_seen_tool_id))
 
-        return Response({
-            "success": True,
-            "plant_no": plant_no,
-            "machine_no": machine_no,
-            "filter_label": filter_label,
-            "start_date": start_dt.strftime("%Y-%m-%d"),
-            "end_date": end_dt.strftime("%Y-%m-%d"),
-            "current_tool": current_tool,
-            "tool_change_count": len(tool_changes),
-            "tool_changes": tool_changes,
-            "shut_height_change_count": len(shut_height_changes),
-            "shut_height_changes": shut_height_changes,
-        })
+        return Response(
+            {
+                "success": True,
+                "plant_no": plant_no,
+                "machine_no": machine_no,
+                "filter_label": filter_label,
+                "start_date": start_dt.strftime("%Y-%m-%d"),
+                "end_date": end_dt.strftime("%Y-%m-%d"),
+                "current_tool": current_tool,
+                "tool_change_count": len(tool_changes),
+                "tool_changes": tool_changes,
+                "shut_height_change_count": len(shut_height_changes),
+                "shut_height_changes": shut_height_changes,
+            }
+        )
 
     except Exception as e:
         return Response({"success": False, "error": str(e)}, status=500)

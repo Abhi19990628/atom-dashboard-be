@@ -1,4 +1,5 @@
 from django.db import models
+from django.db.models.functions import Trim, Upper
 from django.utils import timezone
 from django.utils.timezone import now
 
@@ -2514,6 +2515,19 @@ class IdealTimeSegmentReason(models.Model):
                     "ideal_start_at",
                 ],
                 name="ideal_mode_time_idx",
+            ),
+
+            # Match the normalized plant/mode predicates used by the live
+            # dashboard while narrowing by the event end time.
+            models.Index(
+                Trim("plant_location"),
+                Upper(Trim("ideal_mode")),
+                "ideal_end_at",
+                condition=models.Q(
+                    ideal_end_at__isnull=False,
+                    ideal_time__isnull=False,
+                ),
+                name="ideal_closed_end_idx",
             ),
         ]
 

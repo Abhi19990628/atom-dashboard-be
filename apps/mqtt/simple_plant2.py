@@ -4383,7 +4383,7 @@ from apps.machines.machine_state import MACHINE_STATE
 from apps.data_storage.hourly_idle_tracker import HOURLY_IDLE_TRACKER
 import traceback
 import pytz
-from django.db import connection, transaction, close_old_connections
+from django.db import IntegrityError, connection, transaction, close_old_connections
 import time as time_module
 from threading import RLock
 from collections import defaultdict
@@ -6142,22 +6142,69 @@ class Plant2ExactRequirementState:
                         "OFFLINE",
                     )
 
-                    ideal_event = IdealTimeSegmentReason.objects.create(
-                        plant_location=plant_location,
-                        machine_no=int(machine_no),
-                        ideal_mode="OFFLINE",
-                        ideal_start_at=start_at,
-                        ideal_end_at=None,
-                        ideal_time=None,
-                        closed_by=None,
-                        reason=reason,
-                        specific_reason=specific_reason,
-                        remark=remark,
-                        shift=shift,
-                        report_status=report_status,
-                        submitted_by=submitted_by,
-                        submitted_at=submitted_at,
-                    )
+                    try:
+                        with transaction.atomic():
+                            ideal_event = IdealTimeSegmentReason.objects.create(
+                                plant_location=plant_location,
+                                machine_no=int(machine_no),
+                                ideal_mode="OFFLINE",
+                                ideal_start_at=start_at,
+                                ideal_end_at=None,
+                                ideal_time=None,
+                                closed_by=None,
+                                reason=reason,
+                                specific_reason=specific_reason,
+                                remark=remark,
+                                shift=shift,
+                                report_status=report_status,
+                                submitted_by=submitted_by,
+                                submitted_at=submitted_at,
+                            )
+                    except IntegrityError:
+                        # Another MQTT callback may win the partial-unique
+                        # open-row race for this machine. Reuse that row so
+                        # the next callback does not repeat a full traceback.
+                        ideal_event = (
+                            IdealTimeSegmentReason.objects
+                            .filter(
+                                plant_location=plant_location,
+                                machine_no=int(machine_no),
+                                ideal_end_at__isnull=True,
+                            )
+                            .order_by("-ideal_start_at", "-id")
+                            .first()
+                        )
+                        if ideal_event is None:
+                            raise
+
+                        existing_mode = str(
+                            ideal_event.ideal_mode or ""
+                        ).strip().upper()
+                        if existing_mode != "OFFLINE":
+                            self.active_ideal_segments[machine_no] = {
+                                "mode": existing_mode,
+                                "start_at": self._as_ist(
+                                    ideal_event.ideal_start_at
+                                ),
+                                "ideal_event_id": ideal_event.id,
+                                "canonical_event_id": ideal_event.id,
+                                "event_started_at": self._as_ist(
+                                    ideal_event.ideal_start_at
+                                ),
+                            }
+                            print(
+                                f"⚠️ OPEN IDEAL RACE REUSED | Plant 2 | "
+                                f"M{machine_no} | Mode={existing_mode} | "
+                                f"IdealID={ideal_event.id}",
+                                flush=True,
+                            )
+                            return
+
+                        print(
+                            f"↩️ OPEN OFFLINE RACE REUSED | Plant 2 | "
+                            f"M{machine_no} | IdealID={ideal_event.id}",
+                            flush=True,
+                        )
 
                     print(
                         f"🔴 OPEN OFFLINE SAVED | "
@@ -10500,6 +10547,7 @@ def on_disconnect(client, userdata, rc):
 
 
 def start_plant2_mqtt():
+    
     print("\n" + "🚀" * 50)
     print("🚀 STARTING PLANT 2 MQTT CLIENT")
     print("🚀" * 50 + "\n")
